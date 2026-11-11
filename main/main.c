@@ -8,12 +8,13 @@
 #include "esp_timer.h"
 
 //Para el SPI ADC-MCP3914 //3.3V en AVCC y DVCC, GND en AVGND y DGND
-#define PIN_NUM_MOSI 23 //(Master Out Slave In): El ESP32 envía datos al periférico. SDI
-#define PIN_RESET 16
-#define PIN_NUM_MISO 19 //(Master In Slave Out): El periférico envía datos al ESP32. SDO
-#define PIN_NUM_CLK  18 //SCK (Serial Clock): El pulso que marca el ritmo de la transferencia.
-#define PIN_NUM_CS   5  //CS (Chip Select): Se usa para "activar" el dispositivo con el que queremos hablar.
-#define PIN_DRDY     17 //Data Ready (Datos Listos)
+#define PIN_RESET 32 //13
+#define PIN_DRDY     33 //35 //Data Ready (Datos Listos)
+
+#define PIN_NUM_CS   25  //CS (Chip Select): Se usa para "activar" el dispositivo con el que queremos hablar.
+#define PIN_NUM_CLK  26 //SCK (Serial Clock): El pulso que marca el ritmo de la transferencia.
+#define PIN_NUM_MISO 27 //(Master In Slave Out): El periférico envía datos al ESP32. SDO
+#define PIN_NUM_MOSI 14 //(Master Out Slave In): El ESP32 envía datos al periférico. SDI
 
 //Comunicacion I2C
 #define PIN_SCL     22 //Data Ready (Datos Listos)os)
@@ -65,8 +66,8 @@ const char *reg_names[] = {"CHANEL0", "CHANEL1", "CHANEL2", "CHANEL3","CHANEL4",
 uint8_t reg_addr[] = {CHANEL0, CHANEL1, CHANEL2, CHANEL3,CHANEL4, CHANEL5, CHANEL6, CHANEL7,MOD, PHASE0, PHASE1, 
     GAIN,STATUSCOM, CONFIG0, CONFIG1,OFFCAL_CH0, GAINCAL_CH0,OFFCAL_CH1, GAINCAL_CH1,OFFCAL_CH2, GAINCAL_CH2,OFFCAL_CH3,
      GAINCAL_CH3, OFFCAL_CH4, GAINCAL_CH4,OFFCAL_CH5, GAINCAL_CH5,OFFCAL_CH6, GAINCAL_CH6,OFFCAL_CH7, GAINCAL_CH7,LOCK_CRC};
-const uint8_t channels[] = {CHANEL0, CHANEL1, CHANEL2, CHANEL3}; // Lista de canales a leer 
-#define NUM_CHANNELS 4      // Ajustar según tus canales
+const uint8_t channels[] = {CHANEL6, CHANEL7}; // Se leen los canales 6 y 7
+#define NUM_CHANNELS 2
 #define BUFFER_SIZE 20     // Número de muestras a acumular por canal
 volatile bool drdy_flag = false;
 
@@ -226,7 +227,7 @@ void uart_task(void *arg) //Tarea UART
 uint8_t data[BUF_SIZE];
 uint32_t write_val_ST = 0x1900F0; //STATUSCOM 0x1900FE
 uint32_t write_val_C0 = 0x388050; //CONFIG0
-uint32_t write_val_C1 = 0x00F000; //CONFIG1 0x00FE00 0x007000 para ON CH7, 6 y 5
+uint32_t write_val_C1 = 0x003F00; // CONFIG1: CH0-CH5 apagados; CH6 y CH7 activos
 //uint32_t write_val_OF0 = 0xFFB1E0; //OFFCAL_CH0
 //uint32_t write_val_G0 = 0x800000; //GAINCAL_CH0
 
