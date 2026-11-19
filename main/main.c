@@ -8,17 +8,13 @@
 #include "esp_timer.h"
 
 //Para el SPI ADC-MCP3914 //3.3V en AVCC y DVCC, GND en AVGND y DGND
-#define PIN_RESET 32 //13
-#define PIN_DRDY     33 //35 //Data Ready (Datos Listos)
+#define PIN_RESET 16 //16-32
+#define PIN_DRDY     17 //17-33 //Data Ready (Datos Listos)
 
-#define PIN_NUM_CS   25  //CS (Chip Select): Se usa para "activar" el dispositivo con el que queremos hablar.
-#define PIN_NUM_CLK  26 //SCK (Serial Clock): El pulso que marca el ritmo de la transferencia.
-#define PIN_NUM_MISO 27 //(Master In Slave Out): El periférico envía datos al ESP32. SDO
-#define PIN_NUM_MOSI 14 //(Master Out Slave In): El ESP32 envía datos al periférico. SDI
-
-//Comunicacion I2C
-#define PIN_SCL     22 //Data Ready (Datos Listos)os)
-#define PIN_SDA     21 //Data Ready (Datos Listos)os)
+#define PIN_NUM_CS   5  //5-25 //CS (Chip Select): Se usa para "activar" el dispositivo con el que queremos hablar.
+#define PIN_NUM_CLK  18 //18-26 //SCK (Serial Clock): El pulso que marca el ritmo de la transferencia.
+#define PIN_NUM_MISO 19 //19-27 //(Master In Slave Out): El periférico envía datos al ESP32. SDO
+#define PIN_NUM_MOSI 23 //23-14 //(Master Out Slave In): El ESP32 envía datos al periférico. SDI
 
 spi_device_handle_t spi;
 static const char *TAG = "MCP3914";
@@ -64,23 +60,27 @@ const char *reg_names[] = {"CHANEL0", "CHANEL1", "CHANEL2", "CHANEL3","CHANEL4",
     "GAINCAL_CH5","OFFCAL_CH6", "GAINCAL_CH6","OFFCAL_CH7", "GAINCAL_CH7","LOCK_CRC"};
 // Arreglo con direcciones
 uint8_t reg_addr[] = {CHANEL0, CHANEL1, CHANEL2, CHANEL3,CHANEL4, CHANEL5, CHANEL6, CHANEL7,MOD, PHASE0, PHASE1, 
-    GAIN,STATUSCOM, CONFIG0, CONFIG1,OFFCAL_CH0, GAINCAL_CH0,OFFCAL_CH1, GAINCAL_CH1,OFFCAL_CH2, GAINCAL_CH2,OFFCAL_CH3,
-     GAINCAL_CH3, OFFCAL_CH4, GAINCAL_CH4,OFFCAL_CH5, GAINCAL_CH5,OFFCAL_CH6, GAINCAL_CH6,OFFCAL_CH7, GAINCAL_CH7,LOCK_CRC};
-const uint8_t channels[] = {CHANEL6, CHANEL7}; // Se leen los canales 6 y 7
-#define NUM_CHANNELS 2
-#define BUFFER_SIZE 20     // Número de muestras a acumular por canal
+    GAIN,STATUSCOM, CONFIG0, CONFIG1,OFFCAL_CH0, GAINCAL_CH0,OFFCAL_CH1, GAINCAL_CH1,OFFCAL_CH2, GAINCAL_CH2,OFFCAL_CH3, GAINCAL_CH3, OFFCAL_CH4, GAINCAL_CH4,OFFCAL_CH5, GAINCAL_CH5,OFFCAL_CH6, GAINCAL_CH6,OFFCAL_CH7, GAINCAL_CH7,LOCK_CRC};
+const uint8_t channels[] = {CHANEL5, CHANEL6, CHANEL7}; // Se leen los canales 5, 6 y 7
+#define NUM_CHANNELS 3
+//#define BUFFER_SIZE 20     // Número de muestras a acumular por canal
 volatile bool drdy_flag = false;
 
-// Buffers separados por canal
-size_t buffer_index = 0;
-uint16_t buffer_size_actual=65;
-#define CICLOS 2
+// Ajustar MCP_MCLK_HZ al cristal/reloj realmente instalado en el MCP3914.
+#define MCP_MCLK_HZ 4000000.0 // frecuencia de reloj principal
+#define MCP_DMCLK_DIVIDER 4.0 // Divisor de frecuencia del reloj de muestreo (DMCLK) configurado en CONFIG0, esto implica que la frecuencia de muestreo es MCP_MCLK_HZ / (MCP_DMCLK_DIVIDER * MCP_OSR)
+#define MCP_OSR 256.0 // Oversampling Ratio (OSR) configurado en CONFIG0
+#define MCP_STATUSCOM_VALUE 0x1900FEUL // STATUSCOM: CH5, CH6 y CH7 activos, CRC desactivado, modo normal, DRDY activo en flanco descendente
+#define MCP_CONFIG0_VALUE 0x386050UL // CONFIG0: OSR=256, DMCLK/4, MCLK/4, 2's complement, 24 bits, 1.024V ref, internal clock
+#define MCP_CONFIG1_VALUE 0x001F00UL // CONFIG1: CH0-CH4 apagados; CH5, CH6 y CH7 activos, PGA bypass, 1.024V ref, internal clock
+#define CICLOS 60 //2. Número de ciclos de la señal de entrada a medir (por ejemplo, 60 ciclos de 60Hz = 1 seg), aumentar este valor aumenta la resolución de la medición, pero también el tiempo de adquisición y el tamaño del buffer.
+static volatile uint16_t buffer_size_actual;
 
 //Para el UART
 #define UART_NUM UART_NUM_0
 #define BUF_SIZE (128)
 TaskHandle_t task_read = NULL; //Handle de la tarea
-static bool Bandera_START = false;
+static volatile bool Bandera_START = false;
 
 void CONFIGURACION_SPI() //Configuracion del SPI del ADC
 {
@@ -218,16 +218,20 @@ void mcp_reset(void) //Activa el RESET
 
 uint16_t calcular_buffer(double frecuencia)//Modifica el buffer/muestras si cambia la frecuencia
 {
-    double muestras_por_ciclo = 3906.0 / frecuencia;
-    return (uint16_t)(muestras_por_ciclo * CICLOS);
+    if (!isfinite(frecuencia) || frecuencia <= 0.0) {
+        return 0;
+    }
+
+    const double tasa_muestreo = MCP_MCLK_HZ / (MCP_DMCLK_DIVIDER * MCP_OSR);
+    return (uint16_t)round((tasa_muestreo * CICLOS) / frecuencia);
 }
 
 void uart_task(void *arg) //Tarea UART
 {
 uint8_t data[BUF_SIZE];
-uint32_t write_val_ST = 0x1900F0; //STATUSCOM 0x1900FE
-uint32_t write_val_C0 = 0x388050; //CONFIG0
-uint32_t write_val_C1 = 0x003F00; // CONFIG1: CH0-CH5 apagados; CH6 y CH7 activos
+uint32_t write_val_ST = MCP_STATUSCOM_VALUE; //STATUSCOM 0x1900FE
+uint32_t write_val_C0 = MCP_CONFIG0_VALUE; // CONFIG0: OSR=256
+uint32_t write_val_C1 = MCP_CONFIG1_VALUE; // CONFIG1: CH0-CH4 apagados; CH5, CH6 y CH7 activos
 //uint32_t write_val_OF0 = 0xFFB1E0; //OFFCAL_CH0
 //uint32_t write_val_G0 = 0x800000; //GAINCAL_CH0
 
@@ -281,12 +285,17 @@ uint32_t write_val_C1 = 0x003F00; // CONFIG1: CH0-CH5 apagados; CH6 y CH7 activo
                 ESP_LOGI(TAG, "Comando STOP detectado, DETENIENDO LECTURA de datos de voltaje.");
                 Bandera_START=false;
             }
-            else if (strcasecmp((char*)data, "FRECUENCIA") == 0)
+            else if (strcasecmp((char*)data, "FRECUENCIA") == 0 ||
+                     strcasecmp((char*)data, "FRECUENCIA 60") == 0)
             {
-                ESP_LOGI(TAG, "Comando FRECUENCIA detectado, fijando frecuencia en 60 Hz.");
-                double frecuencia=60;
-                buffer_size_actual = calcular_buffer(frecuencia);
-                ESP_LOGI(TAG, "Buffer actual: %s, Frecuencia: %s ", buffer_size_actual, frecuencia);
+                if (Bandera_START) {
+                    ESP_LOGW(TAG, "Envía STOP antes de cambiar la frecuencia.");
+                } else {
+                    const double frecuencia = 60.0;
+                    buffer_size_actual = calcular_buffer(frecuencia);
+                    ESP_LOGI(TAG, "Ventana: %u muestras para %.0f Hz",
+                             (unsigned)buffer_size_actual, frecuencia);
+                }
             }
              else
             {
@@ -327,46 +336,65 @@ int32_t leer_muestra_ch(uint8_t channel) //Lectura del valor en el ADC
 
 void read_task(void *arg) //Lectura de datos del ADC
 {
-    
-    int32_t raw_buffer[NUM_CHANNELS][buffer_size_actual];
-    double voltaje_buffer[NUM_CHANNELS][buffer_size_actual];
+    double sum[NUM_CHANNELS] = {0};
+    double sum_sq[NUM_CHANNELS] = {0};
+    size_t buffer_index = 0;
+    uint16_t active_window = buffer_size_actual;
+    bool was_running = false;
+
     while (1)
     {
-        while (Bandera_START) 
+        if (!Bandera_START)
         {
-            if (drdy_flag) // Esperamos a que el pin Data Ready (GPIO 4) esté en bajo
+            for (size_t ch = 0; ch < NUM_CHANNELS; ch++) {
+                sum[ch] = 0;
+                sum_sq[ch] = 0;
+            }
+            buffer_index = 0;
+            was_running = false;
+            vTaskDelay(pdMS_TO_TICKS(1));
+            continue;
+        }
+
+        if (!was_running) {
+            active_window = buffer_size_actual;
+            if (active_window == 0) {
+                ESP_LOGE(TAG, "Tamaño de ventana inválido; no se inicia la adquisición.");
+                Bandera_START = false;
+                continue;
+            }
+            was_running = true;
+        }
+
+        if (drdy_flag)
+        {
+            drdy_flag = false;
+            for (size_t ch = 0; ch < NUM_CHANNELS; ch++)
             {
-                drdy_flag = false; // reset flag
+                int32_t raw = leer_muestra_ch(channels[ch]);
+                double voltaje = ((double)raw / 8388608.0) * 800.0;
+                sum[ch] += voltaje;
+                sum_sq[ch] += voltaje * voltaje;
+            }
+            buffer_index++;
+
+            if (buffer_index >= active_window)
+            {
                 for (size_t ch = 0; ch < NUM_CHANNELS; ch++)
                 {
-                    raw_buffer[ch][buffer_index] = leer_muestra_ch(channels[ch]);// Rellena el arreglo Canal / valor raw
-                    voltaje_buffer[ch][buffer_index] =((double)raw_buffer[ch][buffer_index] / 8388608.0) * 800.0; // Hace el cambio de raw a voltaje en un nuevo arreglo
+                    double offset_real = sum[ch] / active_window;
+                    double variance = (sum_sq[ch] / active_window) -
+                                      (offset_real * offset_real);
+                    if (variance < 0) {
+                        variance = 0;
+                    }
+                    double rms = sqrt(variance);
+                    ESP_LOGI(TAG, "CH%u RMS: %.2f mV",
+                             (unsigned)channels[ch], rms);
+                    sum[ch] = 0;
+                    sum_sq[ch] = 0;
                 }
-                 buffer_index++;
-                if (buffer_index >= buffer_size_actual) 
-                {
-                    for (size_t ch = 0; ch < NUM_CHANNELS; ch++) 
-                    {
-                        double sum = 0;
-                        double sum_sq = 0;
-
-                        for (size_t i = 0; i < buffer_size_actual; i++)
-                        {
-                            double v = voltaje_buffer[ch][i];
-                            sum += v;
-                            sum_sq += v * v;
-                        }
-
-                        float offset_real= sum / buffer_size_actual; // calcula el offset de los valores tomados
-                        float variance = (sum_sq / buffer_size_actual) - (offset_real * offset_real); 
-                        if (variance < 0) variance = 0;
-                        float rms = sqrtf(variance); //obtiene el valor RMS
-                        ESP_LOGI(TAG, "CH%u RMS: %.2f mV", channels[ch], rms);
-                    }  
-
-                    buffer_index = 0;
-                    vTaskDelay(pdMS_TO_TICKS(1000));
-                }  
+                buffer_index = 0;
             }
         }
     }
@@ -374,6 +402,7 @@ void read_task(void *arg) //Lectura de datos del ADC
 
 void app_main(void)
 {   
+    buffer_size_actual = calcular_buffer(60.0);
     esp_task_wdt_deinit(); // Desactivar watchdog
     CONFIGURACION_DRDY();
     CONFIGURACION_SPI();
