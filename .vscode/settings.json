@@ -34,5 +34,5 @@
     "--query-driver=**",
     "--compile-commands-dir=c:\\Users\\laptos3b\\Documents\\Espressif\\ADC_MCP3914\\build"
   ],
-  "idf.flashType": "JTAG"
+  "idf.flashType": "UART"
 }

@@ -1,11 +1,12 @@
-#include <stdio.h>
 #include "driver/spi_master.h"
 #include "driver/gpio.h"
 #include "esp_log.h"
-#include "driver/uart.h"
 #include "esp_task_wdt.h"
 #include <math.h>
 #include "esp_timer.h"
+#include <strings.h>
+
+#include "UART.h"
 
 //Para el SPI ADC-MCP3914 //3.3V en AVCC y DVCC, GND en AVGND y DGND
 #define PIN_RESET 16 //16-32
@@ -79,10 +80,6 @@ volatile bool drdy_flag = false;
 #define UART_STREAM_DECIMATION (4U * NUM_CHANNELS)
 static volatile uint16_t buffer_size_actual;
 
-//Para el UART
-#define UART_NUM UART_NUM_0
-#define BUF_SIZE (128)
-TaskHandle_t task_read = NULL; //Handle de la tarea
 static volatile bool Bandera_START = false;
 
 void CONFIGURACION_SPI() //Configuracion del SPI del ADC
@@ -172,25 +169,6 @@ uint32_t mcp_read_reg(uint8_t reg) // LECTURA DE REGISTROS
     return 0;
 }
 
-void CONFIGURACION_UART() //Configuracion inical UART
-{
-    uart_config_t uart_configuracion = {
-        .baud_rate = 460800, //460800,
-        .data_bits = UART_DATA_8_BITS,
-        .parity = UART_PARITY_DISABLE,
-        .stop_bits = UART_STOP_BITS_1,
-        .flow_ctrl = UART_HW_FLOWCTRL_DISABLE,
-        .source_clk = UART_SCLK_DEFAULT,
-        //.rx_flow_ctrl_thresh = 122,
-    };
-
-    // Configura el UART
-    uart_driver_install(UART_NUM, BUF_SIZE * 2, 0, 0, NULL, 0);
-    uart_param_config(UART_NUM, &uart_configuracion);
-    uart_set_pin(UART_NUM, UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE); // Cambia los números de pin según tu conexión
-    ESP_LOGI(TAG, "Comunicacion UART configurado correctamente.");// Info
-}
-
 void IRAM_ATTR drdy_isr_handler(void* arg) //Interrupcion DRDY
 {
     drdy_flag = true; // solo marcamos que DRDY bajó
@@ -229,84 +207,53 @@ uint16_t calcular_buffer(double frecuencia)//Modifica el buffer/muestras si camb
     return (uint16_t)round((tasa_muestreo * CICLOS) / frecuencia);
 }
 
-void uart_task(void *arg) //Tarea UART
+static void procesar_comando_uart(const char *command)
 {
-uint8_t data[BUF_SIZE];
-uint32_t write_val_ST = MCP_STATUSCOM_VALUE; //STATUSCOM 0x1900FE
-uint32_t write_val_C0 = MCP_CONFIG0_VALUE; // CONFIG0: OSR=256
-uint32_t write_val_C1 = MCP_CONFIG1_VALUE; // CONFIG1: CH0-CH4 apagados; CH5, CH6 y CH7 activos
-//uint32_t write_val_OF0 = 0xFFB1E0; //OFFCAL_CH0
-//uint32_t write_val_G0 = 0x800000; //GAINCAL_CH0
-
-    while (1)
+    if (strcasecmp(command, "WRITE") == 0)
     {
-        int len = uart_read_bytes(UART_NUM,data,BUF_SIZE - 1,pdMS_TO_TICKS(100));
-
-        if (len > 0)
-        {
-            data[len] = '\0';   // terminar string
-            ESP_LOGI(TAG, "Recibido: %s", data);
-
-            // Eliminar posible '\r' o '\n'
-            char *ptr = strchr((char*)data, '\r');
-            if (ptr) *ptr = '\0';
-            ptr = strchr((char*)data, '\n');
-            if (ptr) *ptr = '\0';
-
-            if (strcasecmp((char*)data, "WRITE") == 0)  
-            {
-                ESP_LOGI(TAG, "Comando WRITE detectado, ESCRIBIENDO registros.");
-                mcp_write_reg(STATUSCOM, write_val_ST);
-                mcp_write_reg(CONFIG0, write_val_C0);
-                mcp_write_reg(CONFIG1, write_val_C1);
-                //mcp_write_reg(OFFCAL_CH0, write_val_OF0);
-                //mcp_write_reg(GAINCAL_CH0, write_val_G0);
-
-            }
-             else if (strcasecmp((char*)data, "READ") == 0)
-            {
-                ESP_LOGI(TAG, "Comando READ detectado, LEYENDO registros.");
-                for (int i = 0; i < 32; i++)
-                {
-                    uint32_t read_val = mcp_read_reg(reg_addr[i]);
-                    ESP_LOGI(TAG, "Registro %s (0x%02X): 0x%06lX", reg_names[i], reg_addr[i],read_val);
-                    vTaskDelay(pdMS_TO_TICKS(50));
-                }
-            }
-             else if (strcasecmp((char*)data, "RESET") == 0)
-            {
-                ESP_LOGI(TAG, "Comando RESET detectado, RESETEANDO a sus valores predeterminados.");
-                mcp_reset();
-            }
-            else if (strcasecmp((char*)data, "START") == 0)
-            {
-                ESP_LOGI(TAG, "Comando START detectado, INICIANDO LECTURA de datos de voltaje.");
-                Bandera_START=true;
-            }
-            else if (strcasecmp((char*)data, "STOP") == 0)
-            {
-                ESP_LOGI(TAG, "Comando STOP detectado, DETENIENDO LECTURA de datos de voltaje.");
-                Bandera_START=false;
-            }
-            else if (strcasecmp((char*)data, "FRECUENCIA") == 0 ||
-                     strcasecmp((char*)data, "FRECUENCIA 60") == 0)
-            {
-                if (Bandera_START) {
-                    ESP_LOGW(TAG, "Envía STOP antes de cambiar la frecuencia.");
-                } else {
-                    const double frecuencia = 60.0;
-                    buffer_size_actual = calcular_buffer(frecuencia);
-                    ESP_LOGI(TAG, "Ventana: %u muestras para %.0f Hz",
-                             (unsigned)buffer_size_actual, frecuencia);
-                }
-            }
-             else
-            {
-                    ESP_LOGW(TAG, "Valor inválido: %s", data);
-            }
-            // 🔹 Limpiar buffer
-            memset(data, 0, BUF_SIZE);
+        ESP_LOGI(TAG, "Escribiendo configuración del MCP3914.");
+        mcp_write_reg(STATUSCOM, MCP_STATUSCOM_VALUE);
+        mcp_write_reg(CONFIG0, MCP_CONFIG0_VALUE);
+        mcp_write_reg(CONFIG1, MCP_CONFIG1_VALUE);
+    }
+    else if (strcasecmp(command, "READ") == 0)
+    {
+        ESP_LOGI(TAG, "Leyendo registros del MCP3914.");
+        for (size_t i = 0; i < sizeof(reg_addr) / sizeof(reg_addr[0]); i++) {
+            uint32_t value = mcp_read_reg(reg_addr[i]);
+            ESP_LOGI(TAG, "Registro %s (0x%02X): 0x%06lX",
+                     reg_names[i], reg_addr[i], (unsigned long)value);
+            vTaskDelay(pdMS_TO_TICKS(50));
         }
+    }
+    else if (strcasecmp(command, "RESET") == 0)
+    {
+        ESP_LOGI(TAG, "Restableciendo el MCP3914.");
+        mcp_reset();
+    }
+    else if (strcasecmp(command, "START") == 0)
+    {
+        ESP_LOGI(TAG, "Iniciando adquisición.");
+        Bandera_START = true;
+    }
+    else if (strcasecmp(command, "STOP") == 0)
+    {
+        Bandera_START = false;
+        ESP_LOGI(TAG, "Adquisición detenida.");
+    }
+    else if (strcasecmp(command, "FRECUENCIA") == 0 ||
+             strcasecmp(command, "FRECUENCIA 60") == 0)
+    {
+        if (Bandera_START) {
+            ESP_LOGW(TAG, "Envía STOP antes de cambiar la frecuencia.");
+        } else {
+            buffer_size_actual = calcular_buffer(60.0);
+            ESP_LOGI(TAG, "Ventana: %u muestras para 60 Hz",
+                     (unsigned)buffer_size_actual);
+        }
+    }
+    else {
+        ESP_LOGW(TAG, "Comando UART inválido: %s", command);
     }
 }
 
@@ -343,6 +290,7 @@ void read_task(void *arg) //Lectura de datos del ADC
     double sum_sq[NUM_CHANNELS] = {0};
     size_t buffer_index = 0;
     uint32_t stream_sample_count = 0; //buffer para contar muestras transmitidas por UART
+    uint32_t telemetry_dropped = 0;
     uint16_t active_window = buffer_size_actual;
     bool was_running = false;
 
@@ -386,22 +334,13 @@ void read_task(void *arg) //Lectura de datos del ADC
                 sum_sq[ch] += voltaje * voltaje;
 
                 if (stream_sample) {
-                    char sample_line[40];
-                    int line_length = snprintf(
-                        sample_line, sizeof(sample_line), "D,%u,%llu,%ld\n",
-                        (unsigned)channels[ch],
-                        (unsigned long long)sample_time_us,
-                        (long)raw);
-                    if (line_length > 0 &&
-                        line_length < (int)sizeof(sample_line)) {
-                        int bytes_written = uart_write_bytes(
-                            UART_NUM, sample_line, line_length);
-                        if (bytes_written != line_length) {
-                            ESP_LOGE(TAG, "No se pudo enviar muestra UART (%d/%d)",
-                                     bytes_written, line_length);
-                        }
-                    } else {
-                        ESP_LOGE(TAG, "No se pudo formatear muestra para UART");
+                    const uart_sample_t sample = {
+                        .channel = channels[ch],
+                        .timestamp_us = sample_time_us,
+                        .raw = raw,
+                    };
+                    if (!uart_comm_try_send_sample(&sample)) {
+                        telemetry_dropped++;
                     }
                 }
             }
@@ -423,6 +362,11 @@ void read_task(void *arg) //Lectura de datos del ADC
                     sum[ch] = 0;
                     sum_sq[ch] = 0;
                 }
+                if (telemetry_dropped > 0) {
+                    ESP_LOGW(TAG, "Telemetría UART descartada: %lu muestras",
+                             (unsigned long)telemetry_dropped);
+                    telemetry_dropped = 0;
+                }
                 buffer_index = 0;
             }
         }
@@ -435,8 +379,7 @@ void app_main(void)
     esp_task_wdt_deinit(); // Desactivar watchdog
     CONFIGURACION_DRDY();
     CONFIGURACION_SPI();
-    CONFIGURACION_UART(); //Configura y inicializa la comunicacion UART
-    xTaskCreatePinnedToCore(uart_task, "uart_task", 2048, NULL, 10, NULL, 1); //Tarea que recibe por puerto serial.
+    ESP_ERROR_CHECK(uart_comm_init(procesar_comando_uart));
     xTaskCreatePinnedToCore(read_task, "read_task", 6144, NULL, 10, NULL, 0); //Tarea que lee los valores 
     
     while (1)

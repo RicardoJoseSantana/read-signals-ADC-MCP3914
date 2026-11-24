@@ -1,0 +1,157 @@
+#include "UART.h"
+
+#include <stdio.h>
+#include "driver/uart.h"
+#include "esp_log.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/queue.h"
+#include "freertos/task.h"
+
+#define UART_PORT UART_NUM_0
+#define UART_BAUD_RATE 460800
+#define UART_RX_BUFFER_SIZE 256
+#define UART_TX_BUFFER_SIZE 1024
+#define UART_COMMAND_MAX_LENGTH 128
+#define UART_SAMPLE_QUEUE_LENGTH 64
+
+static const char *TAG = "UART_COMM";
+static QueueHandle_t sample_queue;
+static uart_command_handler_t command_handler;
+
+static void uart_tx_task(void *arg)
+{
+    (void)arg;
+    uart_sample_t sample;
+    char line[48];
+
+    while (true) {
+        if (xQueueReceive(sample_queue, &sample, portMAX_DELAY) != pdTRUE) {
+            continue;
+        }
+
+        int length = snprintf(line, sizeof(line), "D,%u,%llu,%ld\n",
+                              (unsigned)sample.channel,
+                              (unsigned long long)sample.timestamp_us,
+                              (long)sample.raw);
+        if (length <= 0 || length >= (int)sizeof(line)) {
+            ESP_LOGE(TAG, "No se pudo formatear una muestra del ADC");
+            continue;
+        }
+
+        int written = uart_write_bytes(UART_PORT, line, length);
+        if (written != length) {
+            ESP_LOGE(TAG, "Transmisión UART incompleta (%d/%d)", written, length);
+        }
+    }
+}
+
+static void uart_rx_task(void *arg)
+{
+    (void)arg;
+    uint8_t input[64];
+    char command[UART_COMMAND_MAX_LENGTH];
+    size_t command_length = 0;
+    bool command_overflow = false;
+
+    while (true) {
+        int bytes_read = uart_read_bytes(UART_PORT, input, sizeof(input),
+                                         pdMS_TO_TICKS(20));
+        if (bytes_read <= 0) {
+            continue;
+        }
+
+        for (int i = 0; i < bytes_read; i++) {
+            char character = (char)input[i];
+            if (character == '\r') {
+                continue;
+            }
+
+            if (character == '\n') {
+                if (command_overflow) {
+                    ESP_LOGW(TAG, "Comando UART excedió el límite de longitud");
+                } else if (command_length > 0) {
+                    command[command_length] = '\0';
+                    command_handler(command);
+                }
+                command_length = 0;
+                command_overflow = false;
+                continue;
+            }
+
+            if (command_length < sizeof(command) - 1) {
+                command[command_length++] = character;
+            } else {
+                command_overflow = true;
+            }
+        }
+    }
+}
+
+esp_err_t uart_comm_init(uart_command_handler_t handler)
+{
+    if (handler == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    const uart_config_t config = {
+        .baud_rate = UART_BAUD_RATE,
+        .data_bits = UART_DATA_8_BITS,
+        .parity = UART_PARITY_DISABLE,
+        .stop_bits = UART_STOP_BITS_1,
+        .flow_ctrl = UART_HW_FLOWCTRL_DISABLE,
+        .source_clk = UART_SCLK_DEFAULT,
+    };
+
+    esp_err_t result = uart_driver_install(UART_PORT, UART_RX_BUFFER_SIZE,
+                                           UART_TX_BUFFER_SIZE, 0, NULL, 0);
+    if (result != ESP_OK) {
+        return result;
+    }
+
+    result = uart_param_config(UART_PORT, &config);
+    if (result != ESP_OK) {
+        return result;
+    }
+
+    result = uart_set_pin(UART_PORT, UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE,
+                          UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE);
+    if (result != ESP_OK) {
+        return result;
+    }
+
+    sample_queue = xQueueCreate(UART_SAMPLE_QUEUE_LENGTH, sizeof(uart_sample_t));
+    if (sample_queue == NULL) {
+        return ESP_ERR_NO_MEM;
+    }
+    command_handler = handler;
+
+    TaskHandle_t tx_task_handle = NULL;
+    BaseType_t task_result = xTaskCreatePinnedToCore(
+        uart_tx_task, "uart_tx_task", 2048, NULL, 4, &tx_task_handle, 1);
+    if (task_result != pdPASS) {
+        vQueueDelete(sample_queue);
+        sample_queue = NULL;
+        return ESP_ERR_NO_MEM;
+    }
+
+    task_result = xTaskCreatePinnedToCore(
+        uart_rx_task, "uart_rx_task", 3072, NULL, 5, NULL, 1);
+    if (task_result != pdPASS) {
+        vTaskDelete(tx_task_handle);
+        vQueueDelete(sample_queue);
+        sample_queue = NULL;
+        return ESP_ERR_NO_MEM;
+    }
+
+    ESP_LOGI(TAG, "UART de monitoreo listo a %d baudios", UART_BAUD_RATE);
+    return ESP_OK;
+}
+
+bool uart_comm_try_send_sample(const uart_sample_t *sample)
+{
+    if (sample == NULL || sample_queue == NULL) {
+        return false;
+    }
+
+    return xQueueSend(sample_queue, sample, 0) == pdTRUE;
+}
