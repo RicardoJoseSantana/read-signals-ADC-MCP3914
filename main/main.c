@@ -61,8 +61,10 @@ const char *reg_names[] = {"CHANEL0", "CHANEL1", "CHANEL2", "CHANEL3","CHANEL4",
 // Arreglo con direcciones
 uint8_t reg_addr[] = {CHANEL0, CHANEL1, CHANEL2, CHANEL3,CHANEL4, CHANEL5, CHANEL6, CHANEL7,MOD, PHASE0, PHASE1, 
     GAIN,STATUSCOM, CONFIG0, CONFIG1,OFFCAL_CH0, GAINCAL_CH0,OFFCAL_CH1, GAINCAL_CH1,OFFCAL_CH2, GAINCAL_CH2,OFFCAL_CH3, GAINCAL_CH3, OFFCAL_CH4, GAINCAL_CH4,OFFCAL_CH5, GAINCAL_CH5,OFFCAL_CH6, GAINCAL_CH6,OFFCAL_CH7, GAINCAL_CH7,LOCK_CRC};
-const uint8_t channels[] = {CHANEL5, CHANEL6, CHANEL7}; // Se leen los canales 5, 6 y 7
-#define NUM_CHANNELS 3
+//const uint8_t channels[] = {CHANEL5, CHANEL6, CHANEL7}; // Se leen los canales 5, 6 y 7
+//#define NUM_CHANNELS 3
+const uint8_t channels[] = {CHANEL3, CHANEL7};
+#define NUM_CHANNELS 2
 //#define BUFFER_SIZE 20     // Número de muestras a acumular por canal
 volatile bool drdy_flag = false;
 
@@ -70,10 +72,11 @@ volatile bool drdy_flag = false;
 #define MCP_MCLK_HZ 4000000.0 // frecuencia de reloj principal
 #define MCP_DMCLK_DIVIDER 4.0 // Divisor de frecuencia del reloj de muestreo (DMCLK) configurado en CONFIG0, esto implica que la frecuencia de muestreo es MCP_MCLK_HZ / (MCP_DMCLK_DIVIDER * MCP_OSR)
 #define MCP_OSR 256.0 // Oversampling Ratio (OSR) configurado en CONFIG0
-#define MCP_STATUSCOM_VALUE 0x1900FEUL // STATUSCOM: CH5, CH6 y CH7 activos, CRC desactivado, modo normal, DRDY activo en flanco descendente
+#define MCP_STATUSCOM_VALUE 0x1900FEUL // STATUSCOM: CRC desactivado y formato de datos de 24 bits
 #define MCP_CONFIG0_VALUE 0x386050UL // CONFIG0: OSR=256, DMCLK/4, MCLK/4, 2's complement, 24 bits, 1.024V ref, internal clock
-#define MCP_CONFIG1_VALUE 0x001F00UL // CONFIG1: CH0-CH4 apagados; CH5, CH6 y CH7 activos, PGA bypass, 1.024V ref, internal clock
+#define MCP_CONFIG1_VALUE 0x007700UL // CONFIG1: CH3 y CH7 activos; los demás canales en shutdown
 #define CICLOS 60 //2. Número de ciclos de la señal de entrada a medir (por ejemplo, 60 ciclos de 60Hz = 1 seg), aumentar este valor aumenta la resolución de la medición, pero también el tiempo de adquisición y el tamaño del buffer.
+#define UART_STREAM_DECIMATION (4U * NUM_CHANNELS)
 static volatile uint16_t buffer_size_actual;
 
 //Para el UART
@@ -172,7 +175,7 @@ uint32_t mcp_read_reg(uint8_t reg) // LECTURA DE REGISTROS
 void CONFIGURACION_UART() //Configuracion inical UART
 {
     uart_config_t uart_configuracion = {
-        .baud_rate = 115200,
+        .baud_rate = 460800, //460800,
         .data_bits = UART_DATA_8_BITS,
         .parity = UART_PARITY_DISABLE,
         .stop_bits = UART_STOP_BITS_1,
@@ -339,6 +342,7 @@ void read_task(void *arg) //Lectura de datos del ADC
     double sum[NUM_CHANNELS] = {0};
     double sum_sq[NUM_CHANNELS] = {0};
     size_t buffer_index = 0;
+    uint32_t stream_sample_count = 0; //buffer para contar muestras transmitidas por UART
     uint16_t active_window = buffer_size_actual;
     bool was_running = false;
 
@@ -369,12 +373,37 @@ void read_task(void *arg) //Lectura de datos del ADC
         if (drdy_flag)
         {
             drdy_flag = false;
+            bool stream_sample =
+                (++stream_sample_count % UART_STREAM_DECIMATION) == 0;
+            uint64_t sample_time_us = stream_sample ? esp_timer_get_time() : 0;
+
             for (size_t ch = 0; ch < NUM_CHANNELS; ch++)
             {
                 int32_t raw = leer_muestra_ch(channels[ch]);
-                double voltaje = ((double)raw / 8388608.0) * 800.0;
+                //double voltaje = ((double)raw / 8388608.0) * 800.0;
+                double voltaje = ((double)raw / 8388608.0) * 781.8;
                 sum[ch] += voltaje;
                 sum_sq[ch] += voltaje * voltaje;
+
+                if (stream_sample) {
+                    char sample_line[40];
+                    int line_length = snprintf(
+                        sample_line, sizeof(sample_line), "D,%u,%llu,%ld\n",
+                        (unsigned)channels[ch],
+                        (unsigned long long)sample_time_us,
+                        (long)raw);
+                    if (line_length > 0 &&
+                        line_length < (int)sizeof(sample_line)) {
+                        int bytes_written = uart_write_bytes(
+                            UART_NUM, sample_line, line_length);
+                        if (bytes_written != line_length) {
+                            ESP_LOGE(TAG, "No se pudo enviar muestra UART (%d/%d)",
+                                     bytes_written, line_length);
+                        }
+                    } else {
+                        ESP_LOGE(TAG, "No se pudo formatear muestra para UART");
+                    }
+                }
             }
             buffer_index++;
 
