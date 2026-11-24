@@ -69,14 +69,16 @@ const uint8_t channels[] = {CHANEL3, CHANEL7};
 //#define BUFFER_SIZE 20     // Número de muestras a acumular por canal
 volatile bool drdy_flag = false;
 
-// Ajustar MCP_MCLK_HZ al cristal/reloj realmente instalado en el MCP3914.
-#define MCP_MCLK_HZ 4000000.0 // frecuencia de reloj principal
-#define MCP_DMCLK_DIVIDER 4.0 // Divisor de frecuencia del reloj de muestreo (DMCLK) configurado en CONFIG0, esto implica que la frecuencia de muestreo es MCP_MCLK_HZ / (MCP_DMCLK_DIVIDER * MCP_OSR)
+#define MCP_MCLK_HZ 8000000.0 // Cristal de 8 MHz; CONFIG1.CLKEXT=0
+#define MCP_DMCLK_DIVIDER 4.0 // DMCLK = AMCLK / 4
 #define MCP_OSR 256.0 // Oversampling Ratio (OSR) configurado en CONFIG0
+#define MCP_VREF_MV 1200.0 // Referencia interna nominal
+#define MCP_PGA_GAIN 1.0 // GAIN se configura explícitamente a x1 en todos los canales
+#define MCP_GAIN_VALUE 0x000000UL
 #define MCP_STATUSCOM_VALUE 0x1900FEUL // STATUSCOM: CRC desactivado y formato de datos de 24 bits
-#define MCP_CONFIG0_VALUE 0x386050UL // CONFIG0: OSR=256, DMCLK/4, MCLK/4, 2's complement, 24 bits, 1.024V ref, internal clock
-#define MCP_CONFIG1_VALUE 0x007700UL // CONFIG1: CH3 y CH7 activos; los demás canales en shutdown
-#define CICLOS 60 //2. Número de ciclos de la señal de entrada a medir (por ejemplo, 60 ciclos de 60Hz = 1 seg), aumentar este valor aumenta la resolución de la medición, pero también el tiempo de adquisición y el tamaño del buffer.
+#define MCP_CONFIG0_VALUE 0x386050UL // CONFIG0: OSR=256, PRE=00 (AMCLK=MCLK), BOOST=x1
+#define MCP_CONFIG1_VALUE 0x007700UL // CONFIG1: referencia interna, cristal habilitado, CH3 y CH7 activos
+#define MCP_RMS_WINDOW_MS 1000.0 // Ventana temporal fija; no presupone frecuencia de señal
 #define UART_STREAM_DECIMATION (4U * NUM_CHANNELS)
 static volatile uint16_t buffer_size_actual;
 
@@ -94,7 +96,7 @@ void CONFIGURACION_SPI() //Configuracion del SPI del ADC
     };
 
     spi_device_interface_config_t devcfg = {
-        .clock_speed_hz = 8 * 1000 * 1000, // 1 MHz
+        .clock_speed_hz = 8 * 1000 * 1000, // 8 MHz
         .mode = 0,                          // SPI mode 0
         .spics_io_num = PIN_NUM_CS,
         .queue_size = 7,
@@ -139,6 +141,14 @@ void mcp_write_reg(uint8_t reg, uint32_t data) // ESCRITURA DE REGISTROS
     };
     spi_device_transmit(spi, &t);
     }
+
+static void mcp_apply_configuration(void)
+{
+    mcp_write_reg(GAIN, MCP_GAIN_VALUE);
+    mcp_write_reg(STATUSCOM, MCP_STATUSCOM_VALUE);
+    mcp_write_reg(CONFIG0, MCP_CONFIG0_VALUE);
+    mcp_write_reg(CONFIG1, MCP_CONFIG1_VALUE);
+}
 
 uint32_t mcp_read_reg(uint8_t reg) // LECTURA DE REGISTROS
 {
@@ -197,14 +207,18 @@ void mcp_reset(void) //Activa el RESET
     vTaskDelay(pdMS_TO_TICKS(10));
 }
 
-uint16_t calcular_buffer(double frecuencia)//Modifica el buffer/muestras si cambia la frecuencia
+uint16_t calcular_buffer(void)
 {
-    if (!isfinite(frecuencia) || frecuencia <= 0.0) {
+    const double tasa_muestreo =
+        MCP_MCLK_HZ / (MCP_DMCLK_DIVIDER * MCP_OSR);
+    const double muestras =
+        round(tasa_muestreo * MCP_RMS_WINDOW_MS / 1000.0);
+
+    if (!isfinite(muestras) || muestras < 1.0 || muestras > UINT16_MAX) {
         return 0;
     }
 
-    const double tasa_muestreo = MCP_MCLK_HZ / (MCP_DMCLK_DIVIDER * MCP_OSR);
-    return (uint16_t)round((tasa_muestreo * CICLOS) / frecuencia);
+    return (uint16_t)muestras;
 }
 
 static void procesar_comando_uart(const char *command)
@@ -212,9 +226,7 @@ static void procesar_comando_uart(const char *command)
     if (strcasecmp(command, "WRITE") == 0)
     {
         ESP_LOGI(TAG, "Escribiendo configuración del MCP3914.");
-        mcp_write_reg(STATUSCOM, MCP_STATUSCOM_VALUE);
-        mcp_write_reg(CONFIG0, MCP_CONFIG0_VALUE);
-        mcp_write_reg(CONFIG1, MCP_CONFIG1_VALUE);
+        mcp_apply_configuration();
     }
     else if (strcasecmp(command, "READ") == 0)
     {
@@ -230,6 +242,7 @@ static void procesar_comando_uart(const char *command)
     {
         ESP_LOGI(TAG, "Restableciendo el MCP3914.");
         mcp_reset();
+        mcp_apply_configuration();
     }
     else if (strcasecmp(command, "START") == 0)
     {
@@ -245,11 +258,11 @@ static void procesar_comando_uart(const char *command)
              strcasecmp(command, "FRECUENCIA 60") == 0)
     {
         if (Bandera_START) {
-            ESP_LOGW(TAG, "Envía STOP antes de cambiar la frecuencia.");
+            ESP_LOGW(TAG, "Envía STOP antes de actualizar la ventana RMS.");
         } else {
-            buffer_size_actual = calcular_buffer(60.0);
-            ESP_LOGI(TAG, "Ventana: %u muestras para 60 Hz",
-                     (unsigned)buffer_size_actual);
+            buffer_size_actual = calcular_buffer();
+            ESP_LOGI(TAG, "Ventana RMS fija: %u muestras (~%.0f ms), sin asumir frecuencia",
+                     (unsigned)buffer_size_actual, MCP_RMS_WINDOW_MS);
         }
     }
     else {
@@ -286,7 +299,6 @@ int32_t leer_muestra_ch(uint8_t channel) //Lectura del valor en el ADC
 
 void read_task(void *arg) //Lectura de datos del ADC
 {
-    double sum[NUM_CHANNELS] = {0};
     double sum_sq[NUM_CHANNELS] = {0};
     size_t buffer_index = 0;
     uint32_t stream_sample_count = 0; //buffer para contar muestras transmitidas por UART
@@ -299,7 +311,6 @@ void read_task(void *arg) //Lectura de datos del ADC
         if (!Bandera_START)
         {
             for (size_t ch = 0; ch < NUM_CHANNELS; ch++) {
-                sum[ch] = 0;
                 sum_sq[ch] = 0;
             }
             buffer_index = 0;
@@ -328,9 +339,8 @@ void read_task(void *arg) //Lectura de datos del ADC
             for (size_t ch = 0; ch < NUM_CHANNELS; ch++)
             {
                 int32_t raw = leer_muestra_ch(channels[ch]);
-                //double voltaje = ((double)raw / 8388608.0) * 800.0;
-                double voltaje = ((double)raw / 8388608.0) * 781.8;
-                sum[ch] += voltaje;
+                double voltaje = ((double)raw / 8388608.0) *
+                                 (MCP_VREF_MV / (1.5 * MCP_PGA_GAIN));
                 sum_sq[ch] += voltaje * voltaje;
 
                 if (stream_sample) {
@@ -350,16 +360,9 @@ void read_task(void *arg) //Lectura de datos del ADC
             {
                 for (size_t ch = 0; ch < NUM_CHANNELS; ch++)
                 {
-                    double offset_real = sum[ch] / active_window;
-                    double variance = (sum_sq[ch] / active_window) -
-                                      (offset_real * offset_real);
-                    if (variance < 0) {
-                        variance = 0;
-                    }
-                    double rms = sqrt(variance);
+                    double rms = sqrt(sum_sq[ch] / active_window);
                     ESP_LOGI(TAG, "CH%u RMS: %.2f mV",
                              (unsigned)channels[ch], rms);
-                    sum[ch] = 0;
                     sum_sq[ch] = 0;
                 }
                 if (telemetry_dropped > 0) {
@@ -375,10 +378,11 @@ void read_task(void *arg) //Lectura de datos del ADC
 
 void app_main(void)
 {   
-    buffer_size_actual = calcular_buffer(60.0);
+    buffer_size_actual = calcular_buffer();
     esp_task_wdt_deinit(); // Desactivar watchdog
     CONFIGURACION_DRDY();
     CONFIGURACION_SPI();
+    mcp_apply_configuration();
     ESP_ERROR_CHECK(uart_comm_init(procesar_comando_uart));
     xTaskCreatePinnedToCore(read_task, "read_task", 6144, NULL, 10, NULL, 0); //Tarea que lee los valores 
     
