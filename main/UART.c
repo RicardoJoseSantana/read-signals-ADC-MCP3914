@@ -5,10 +5,11 @@
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
 
 #define UART_PORT UART_NUM_0
-#define UART_BAUD_RATE 460800
+#define UART_BAUD_RATE 921600
 #define UART_RX_BUFFER_SIZE 256
 #define UART_TX_BUFFER_SIZE 1024
 #define UART_COMMAND_MAX_LENGTH 128
@@ -16,23 +17,32 @@
 
 static const char *TAG = "UART_COMM";
 static QueueHandle_t sample_queue;
+static SemaphoreHandle_t stream_mutex;
 static uart_command_handler_t command_handler;
+static bool stream_enabled;
 
 static void uart_tx_task(void *arg)
 {
     (void)arg;
     uart_sample_t sample;
-    char line[48];
+    char line[96];
 
     while (true) {
         if (xQueueReceive(sample_queue, &sample, portMAX_DELAY) != pdTRUE) {
             continue;
         }
+        if (!uart_comm_stream_enabled()) {
+            continue;
+        }
 
-        int length = snprintf(line, sizeof(line), "D,%u,%llu,%ld\n",
-                              (unsigned)sample.channel,
+        int length = snprintf(line, sizeof(line), "S,%llu,%ld,%ld,%ld,%ld,%ld,%ld\n",
                               (unsigned long long)sample.timestamp_us,
-                              (long)sample.raw);
+                              (long)sample.raw[0],
+                              (long)sample.raw[1],
+                              (long)sample.raw[2],
+                              (long)sample.raw[3],
+                              (long)sample.raw[4],
+                              (long)sample.raw[5]);
         if (length <= 0 || length >= (int)sizeof(line)) {
             ESP_LOGE(TAG, "No se pudo formatear una muestra del ADC");
             continue;
@@ -110,27 +120,42 @@ esp_err_t uart_comm_init(uart_command_handler_t handler)
 
     result = uart_param_config(UART_PORT, &config);
     if (result != ESP_OK) {
+        uart_driver_delete(UART_PORT);
         return result;
     }
 
     result = uart_set_pin(UART_PORT, UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE,
                           UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE);
     if (result != ESP_OK) {
+        uart_driver_delete(UART_PORT);
         return result;
     }
 
     sample_queue = xQueueCreate(UART_SAMPLE_QUEUE_LENGTH, sizeof(uart_sample_t));
     if (sample_queue == NULL) {
+        uart_driver_delete(UART_PORT);
         return ESP_ERR_NO_MEM;
     }
+
+    stream_mutex = xSemaphoreCreateMutex();
+    if (stream_mutex == NULL) {
+        vQueueDelete(sample_queue);
+        sample_queue = NULL;
+        uart_driver_delete(UART_PORT);
+        return ESP_ERR_NO_MEM;
+    }
+    __atomic_store_n(&stream_enabled, false, __ATOMIC_RELEASE);
     command_handler = handler;
 
     TaskHandle_t tx_task_handle = NULL;
     BaseType_t task_result = xTaskCreatePinnedToCore(
         uart_tx_task, "uart_tx_task", 2048, NULL, 4, &tx_task_handle, 1);
     if (task_result != pdPASS) {
+        vSemaphoreDelete(stream_mutex);
+        stream_mutex = NULL;
         vQueueDelete(sample_queue);
         sample_queue = NULL;
+        uart_driver_delete(UART_PORT);
         return ESP_ERR_NO_MEM;
     }
 
@@ -138,8 +163,11 @@ esp_err_t uart_comm_init(uart_command_handler_t handler)
         uart_rx_task, "uart_rx_task", 3072, NULL, 5, NULL, 1);
     if (task_result != pdPASS) {
         vTaskDelete(tx_task_handle);
+        vSemaphoreDelete(stream_mutex);
+        stream_mutex = NULL;
         vQueueDelete(sample_queue);
         sample_queue = NULL;
+        uart_driver_delete(UART_PORT);
         return ESP_ERR_NO_MEM;
     }
 
@@ -147,11 +175,37 @@ esp_err_t uart_comm_init(uart_command_handler_t handler)
     return ESP_OK;
 }
 
+esp_err_t uart_comm_set_stream_enabled(bool enabled)
+{
+    if (sample_queue == NULL || stream_mutex == NULL) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    if (xSemaphoreTake(stream_mutex, portMAX_DELAY) != pdTRUE) {
+        return ESP_FAIL;
+    }
+    xQueueReset(sample_queue);
+    __atomic_store_n(&stream_enabled, enabled, __ATOMIC_RELEASE);
+    xSemaphoreGive(stream_mutex);
+    return ESP_OK;
+}
+
+bool uart_comm_stream_enabled(void)
+{
+    return __atomic_load_n(&stream_enabled, __ATOMIC_ACQUIRE);
+}
+
 bool uart_comm_try_send_sample(const uart_sample_t *sample)
 {
-    if (sample == NULL || sample_queue == NULL) {
+    if (sample == NULL || sample_queue == NULL || stream_mutex == NULL) {
         return false;
     }
 
-    return xQueueSend(sample_queue, sample, 0) == pdTRUE;
+    if (xSemaphoreTake(stream_mutex, 0) != pdTRUE) {
+        return false;
+    }
+    bool queued = uart_comm_stream_enabled() &&
+                  xQueueSend(sample_queue, sample, 0) == pdTRUE;
+    xSemaphoreGive(stream_mutex);
+    return queued;
 }
