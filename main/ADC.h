@@ -9,6 +9,9 @@ typedef struct {
     uint64_t timestamp_us;
     int32_t current_raw[3]; // ia=CH7, ib=CH6, ic=CH5
     int32_t voltage_raw[3]; // va=CH3, vb=CH2, vc=CH1
+    float speed_rpm;        // Velocidad mecánica sincronizada con Ts (RPM)
+    float speed_rad_s;      // Velocidad angular mecánica sincronizada con Ts (rad/s)
+    bool speed_new_rev;     // true cuando en esta muestra Ts se completó una vuelta real
 } mcp3914_sample_t;
 
 typedef void (*mcp3914_sample_callback_t)(const mcp3914_sample_t *sample);

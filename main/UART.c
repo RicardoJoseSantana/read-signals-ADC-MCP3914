@@ -1,8 +1,10 @@
 #include "UART.h"
+#include "SENSOR_VEL.h"
 
 #include <stdio.h>
 #include "driver/uart.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
 #include "freertos/semphr.h"
@@ -14,6 +16,8 @@
 #define UART_TX_BUFFER_SIZE 1024
 #define UART_COMMAND_MAX_LENGTH 128
 #define UART_SAMPLE_QUEUE_LENGTH 64
+#define UART_VEL_TX_INTERVAL_MS 50U
+#define UART_VEL_TX_INTERVAL_US ((uint64_t)UART_VEL_TX_INTERVAL_MS * 1000ULL)
 
 static const char *TAG = "UART_COMM";
 static QueueHandle_t sample_queue;
@@ -21,17 +25,68 @@ static SemaphoreHandle_t stream_mutex;
 static uart_command_handler_t command_handler;
 static bool stream_enabled;
 
+static bool send_velocity_frame(char *vel_line, size_t vel_line_size,
+                                uint64_t timestamp_us, float speed_rpm,
+                                float speed_rad_s, uint32_t speed_rejected)
+{
+    int vel_length = snprintf(vel_line, vel_line_size,
+                              "V,%llu,%.2f,%.3f,%lu\n",
+                              (unsigned long long)timestamp_us,
+                              speed_rpm,
+                              speed_rad_s,
+                              (unsigned long)speed_rejected);
+    if (vel_length <= 0 || vel_length >= (int)vel_line_size) {
+        ESP_LOGE(TAG, "No se pudo formatear una muestra de velocidad");
+        return false;
+    }
+
+    int vel_written = uart_write_bytes(UART_PORT, vel_line, vel_length);
+    if (vel_written != vel_length) {
+        ESP_LOGE(TAG, "Transmisión UART de velocidad incompleta (%d/%d)",
+                 vel_written, vel_length);
+        return false;
+    }
+    return true;
+}
+
 static void uart_tx_task(void *arg)
 {
     (void)arg;
     uart_sample_t sample;
     char line[96];
+    char vel_line[64];
+    uint64_t last_vel_tx_us = 0;
 
     while (true) {
-        if (xQueueReceive(sample_queue, &sample, portMAX_DELAY) != pdTRUE) {
+        if (xQueueReceive(sample_queue, &sample,
+                          pdMS_TO_TICKS(UART_VEL_TX_INTERVAL_MS)) != pdTRUE) {
+            const uint64_t now_us = (uint64_t)esp_timer_get_time();
+            const uint64_t last_sync_us = VELOCIDAD_GET_LAST_UPDATE_US();
+
+            // Si el ADC no ha actualizado la velocidad (STOP o sin respuesta de DRDY),
+            // se mide de forma independiente en el núcleo 1 cada 50 ms.
+            if (last_sync_us == 0 ||
+                now_us < last_sync_us ||
+                (now_us - last_sync_us) >= UART_VEL_TX_INTERVAL_US) {
+                vel_muestra_t vel = {0};
+                VELOCIDAD_ACTUALIZAR(now_us, &vel);
+
+                if (uart_comm_stream_enabled()) {
+                    if (send_velocity_frame(vel_line, sizeof(vel_line), now_us,
+                                            vel.rpm, vel.rad_s,
+                                            VELOCIDAD_GET_RECHAZADOS())) {
+                        last_vel_tx_us = now_us;
+                    }
+                } else {
+                    last_vel_tx_us = 0;
+                }
+            } else if (!uart_comm_stream_enabled()) {
+                last_vel_tx_us = 0;
+            }
             continue;
         }
         if (!uart_comm_stream_enabled()) {
+            last_vel_tx_us = 0;
             continue;
         }
 
@@ -51,6 +106,18 @@ static void uart_tx_task(void *arg)
         int written = uart_write_bytes(UART_PORT, line, length);
         if (written != length) {
             ESP_LOGE(TAG, "Transmisión UART incompleta (%d/%d)", written, length);
+        }
+
+        if (last_vel_tx_us == 0 ||
+            sample.timestamp_us < last_vel_tx_us ||
+            (sample.timestamp_us - last_vel_tx_us) >= UART_VEL_TX_INTERVAL_US) {
+            if (send_velocity_frame(vel_line, sizeof(vel_line),
+                                    sample.timestamp_us,
+                                    sample.speed_rpm,
+                                    sample.speed_rad_s,
+                                    sample.speed_rejected)) {
+                last_vel_tx_us = sample.timestamp_us;
+            }
         }
     }
 }
@@ -149,7 +216,7 @@ esp_err_t uart_comm_init(uart_command_handler_t handler)
 
     TaskHandle_t tx_task_handle = NULL;
     BaseType_t task_result = xTaskCreatePinnedToCore(
-        uart_tx_task, "uart_tx_task", 2048, NULL, 4, &tx_task_handle, 1);
+        uart_tx_task, "uart_tx_task", 4096, NULL, 4, &tx_task_handle, 1);
     if (task_result != pdPASS) {
         vSemaphoreDelete(stream_mutex);
         stream_mutex = NULL;

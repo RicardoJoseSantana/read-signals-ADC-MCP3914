@@ -11,6 +11,9 @@
 typedef struct {
     uint64_t timestamp_us;
     int32_t raw[UART_SAMPLE_CHANNEL_COUNT]; // CH7, CH6, CH5, CH3, CH2, CH1
+    float speed_rpm;
+    float speed_rad_s;
+    uint32_t speed_rejected;
 } uart_sample_t;
 
 typedef void (*uart_command_handler_t)(const char *command);

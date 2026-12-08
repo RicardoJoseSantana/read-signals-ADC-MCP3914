@@ -8,6 +8,7 @@
 #include "freertos/task.h"
 
 #include "ADC.h"
+#include "SENSOR_VEL.h"
 #include "UART.h"
 
 //Para el SPI ADC-MCP3914 //3.3V en AVCC y DVCC, GND en AVGND y DGND
@@ -593,6 +594,12 @@ static void procesar_comando_uart(const char *command)
                      esp_err_to_name(result));
         }
     }
+    else if (strcasecmp(command, "VEL") == 0)
+    {
+        ESP_LOGI(TAG, "Velocidad: %.2f RPM | %.3f rad/s | rechazados=%lu",
+                 VELOCIDAD_GET_RPM(), VELOCIDAD_GET_RAD_S(),
+                 (unsigned long)VELOCIDAD_GET_RECHAZADOS());
+    }
     else {
         ESP_LOGW(TAG, "Comando UART inválido: %s", command);
     }
@@ -655,6 +662,9 @@ void read_task(void *arg)
             continue;
         }
 
+        vel_muestra_t vel_sample = {0};
+        VELOCIDAD_ACTUALIZAR(event_time_us, &vel_sample);
+
         mcp3914_sample_t sample = {
             .sequence = sample_sequence,
             .timestamp_us = event_time_us,
@@ -668,6 +678,9 @@ void read_task(void *arg)
                 channel_raw[CHANEL2],
                 channel_raw[CHANEL1],
             },
+            .speed_rpm = vel_sample.rpm,
+            .speed_rad_s = vel_sample.rad_s,
+            .speed_new_rev = vel_sample.vuelta_nueva,
         };
 
         taskENTER_CRITICAL(&sample_lock);
@@ -684,6 +697,9 @@ void read_task(void *arg)
             uart_sample_t uart_sample = {
                 .timestamp_us = event_time_us,
                 .raw = {0},
+                .speed_rpm = sample.speed_rpm,
+                .speed_rad_s = sample.speed_rad_s,
+                .speed_rejected = VELOCIDAD_GET_RECHAZADOS(),
             };
             for (size_t i = 0; i < UART_STREAM_CHANNEL_COUNT; i++) {
                 uart_sample.raw[i] = channel_raw[telemetry_channels[i]];
@@ -719,7 +735,12 @@ void app_main(void)
     }
 
     ESP_ERROR_CHECK(CONFIGURACION_DRDY(acquisition_task_handle));
-    ESP_ERROR_CHECK(mcp_apply_configuration());
+    esp_err_t mcp_result = mcp_apply_configuration();
+    if (mcp_result != ESP_OK) {
+        ESP_LOGW(TAG, "MCP3914 no respondió al iniciar (%s); el sensor de velocidad seguirá operando.",
+                 esp_err_to_name(mcp_result));
+    }
+    ESP_ERROR_CHECK(VELOCIDAD_INICIAR());
 
     esp_err_t uart_result = uart_comm_init(procesar_comando_uart);
     if (uart_result != ESP_OK) {
